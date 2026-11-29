@@ -309,15 +309,19 @@ class AILibraryTests(unittest.TestCase):
         restored = ai_prompts.configure(self.state, {"scope": "translate", "text": ""}, "en")
         self.assertEqual(restored["defaults"]["translate"], english["translate"])
 
+    def _ai_request(self, host, peer, extra=(), *, scheme="https"):
+        from fastapi import Request
+
+        headers = [("host", host), ("sec-fetch-site", "same-origin"), *extra]
+        return Request({"type": "http", "method": "GET", "scheme": scheme, "path": "/",
+                        "headers": [(key.encode(), value.encode()) for key, value in headers],
+                        "client": (peer, 12345), "app": SimpleNamespace(state=self.state)})
+
     def test_public_routes_cannot_use_saved_connections_with_a_valid_session(self):
-        from fastapi import HTTPException, Request, Response
+        from fastapi import HTTPException, Response
         from peach import routes_api
 
-        def request(host, peer, extra=()):
-            headers = [("host", host), ("sec-fetch-site", "same-origin"), *extra]
-            return Request({"type": "http", "method": "GET", "scheme": "https", "path": "/",
-                            "headers": [(key.encode(), value.encode()) for key, value in headers],
-                            "client": (peer, 12345), "app": SimpleNamespace(state=self.state)})
+        request = self._ai_request
 
         from ipaddress import IPv4Address
 
@@ -345,6 +349,49 @@ class AILibraryTests(unittest.TestCase):
                     self.assertEqual(denied.exception.detail["message_code"], "api.aiLibrary.privateAccess")
             private = request(private_host, f"::ffff:{private_peer}")
             self.assertTrue(routes_api.ai_connections(private, Response())["providers"])
+
+    def test_configured_lan_host_allows_saved_connections_with_the_existing_session(self):
+        from fastapi import HTTPException, Response
+        from peach import routes_api
+
+        host = "peach.home.arpa"
+        peer = "10.0.0.3"
+        trusted = self._ai_request(host, peer, (("referer", f"https://{host}/search"),))
+        with patch.dict(os.environ, {"PEACH_AI_LAN_HOST": "", "PEACH_HEADLESS_MANAGED": "1"}), \
+             patch.object(routes_api, "authenticated_client", return_value=True) as authenticated:
+            with self.assertRaises(HTTPException) as unconfigured:
+                routes_api.ai_connections(trusted, Response())
+            self.assertEqual(unconfigured.exception.status_code, 403)
+
+            os.environ["PEACH_AI_LAN_HOST"] = host
+            self.assertTrue(routes_api.ai_connections(trusted, Response())["providers"])
+            with self.assertRaises(HTTPException) as management:
+                routes_api.ai_configure(trusted, Response(), body={})
+            self.assertEqual(management.exception.status_code, 403)
+
+            for denied in (
+                self._ai_request(host, "203.0.113.5"),
+                self._ai_request(host, peer, scheme="http"),
+                self._ai_request(host, peer, (("x-forwarded-for", peer),)),
+                self._ai_request(host, peer, (("cf-ray", "example"),)),
+                self._ai_request(host, peer, (("origin", "https://other.example.test"),)),
+                self._ai_request(host, peer, (("referer", f"http://{host}/search"),)),
+                self._ai_request("other.home.arpa", peer),
+            ):
+                with self.assertRaises(HTTPException) as forbidden:
+                    routes_api.ai_connections(denied, Response())
+                self.assertEqual(forbidden.exception.status_code, 403)
+
+            self.state.settings.tunnel_hostname = host
+            with self.assertRaises(HTTPException) as tunnel:
+                routes_api.ai_connections(trusted, Response())
+            self.assertEqual(tunnel.exception.status_code, 403)
+            self.state.settings.tunnel_hostname = ""
+
+            authenticated.return_value = False
+            with self.assertRaises(HTTPException) as signed_out:
+                routes_api.ai_connections(trusted, Response())
+            self.assertEqual(signed_out.exception.status_code, 401)
 
     def test_search_plan_keeps_supported_filters_and_ignores_model_supplied_results(self):
         proposal = InferenceResult("served-model", {"tag": "眼镜,unknown,眼镜", "year": "2024",

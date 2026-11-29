@@ -55,18 +55,18 @@ def provider_health(request: Request, args: dict[str, str] = Depends(require_aut
     return request.app.state.providers.health()
 
 
-def _ai_access(request: Request):
+def _ai_access(request: Request, *, allow_lan_host: bool = True):
     site = request.headers.get("sec-fetch-site", "").lower()
     if site and site != "same-origin":
         raise HTTPException(403, message_fields("api.auth.submitFromSettings"))
-    if not private_ai_client(request):
+    if not private_ai_client(request, allow_lan_host=allow_lan_host):
         raise HTTPException(403, message_fields("api.aiLibrary.privateAccess"))
     if not (site == "same-origin" and loopback_client(request)) and not authenticated_client(request):
         raise HTTPException(401, "unauthorized")
 
 
 def _ai_admin(request: Request):
-    _ai_access(request)
+    _ai_access(request, allow_lan_host=False)
     if not local_client(request):
         raise HTTPException(403, message_fields("api.configuration.openOnHost"))
 

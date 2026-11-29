@@ -98,6 +98,8 @@ PEACH_MEDIA_ROOT=/srv/videos
 
 容器内 HTTP 端口固定为 8900，访问端口在 Compose 设置。默认只发布到宿主机 `127.0.0.1`，远程访问使用私有 VPN 或 SSH 隧道。需要局域网访问时，通过 `PEACH_BIND` 绑定宿主机的局域网地址，并设置访问密码。公网托管边界见 [安全说明](../SECURITY.md)。Docker 镜像不提供多人账号或租户隔离。
 
+使用局域网专用 HTTPS 域名访问馆藏 AI 时，可在 Peach 容器的 `environment` 中设置 `PEACH_AI_LAN_HOST: peach.home.arpa`，填实际主机名。网关须限制只有局域网设备能访问，并向 Peach 保留该主机名。Peach 仍要求有效登录，并检查请求来源。此入口可以使用已保存的 AI 连接，连接管理与 ChatGPT 订阅仍走各自的授权入口。见 [ADR-0183](adr/0183-opt-in-lan-host-for-library-ai.md)。
+
 ## 配置文件与路径
 
 配置文件位于数据卷内的 `/data/config.toml`。在浏览器配置页的「媒体目录」中添加目录：填写 `/media` 或 `/media/115` 等容器内目录，选择媒体来源和读取策略，再保存。已有目录改了位置时，修改这一行的媒体目录；数据库路径的对应关系由 Peach 管理。

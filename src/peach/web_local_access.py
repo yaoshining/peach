@@ -47,26 +47,34 @@ def _ai_local_address(host: str) -> bool:
     return address.is_loopback or address.is_link_local or is_private_lan(address)
 
 
-def private_ai_client(request: Request) -> bool:
-    """Saved AI connections require a direct private peer and a private entry point."""
+def private_ai_client(request: Request, *, allow_lan_host: bool = True) -> bool:
+    """已保存的 AI 连接要求私网连接，局域网 DNS 名须显式配置并使用 HTTPS。"""
     if (not request.client or not _ai_local_address(request.client.host) or tunnel_forwarded(request)
             or any(header == "forwarded" or header.startswith(("x-forwarded-", "cf-")) for header in request.headers)):
         return False
     settings = request.app.state.settings
     mdns = (getattr(settings, "mdns_name", "") or "").lower().rstrip(".").removesuffix(".local")
     public = (getattr(settings, "tunnel_hostname", "") or "").lower().rstrip(".")
+    lan_host = os.environ.get("PEACH_AI_LAN_HOST", "").strip().lower().rstrip(".") if allow_lan_host else ""
+    if not tunnel.HOSTNAME_RE.fullmatch(lan_host):
+        lan_host = ""
 
-    def private_host(host):
+    def private_host(host, scheme):
         host = (host or "").lower().rstrip(".")
-        return host != public and (host == "localhost" or (bool(mdns) and host == mdns + ".local") or _ai_local_address(host))
+        return host != public and (
+            host == "localhost" or (bool(mdns) and host == mdns + ".local")
+            or _ai_local_address(host) or (bool(lan_host) and host == lan_host and scheme == "https")
+        )
 
     try:
-        if not private_host(request.url.hostname):
+        if not private_host(request.url.hostname, request.url.scheme):
             return False
         for header in ("origin", "referer"):
             value = request.headers.get(header)
-            if value and value != "null" and not private_host(urlsplit(value).hostname):
-                return False
+            if value and value != "null":
+                source = urlsplit(value)
+                if not private_host(source.hostname, source.scheme):
+                    return False
     except ValueError:
         return False
     return True
