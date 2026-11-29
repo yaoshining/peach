@@ -199,6 +199,13 @@ def _delete_runs(connection, where: str, params) -> int:
     return connection.execute(f"DELETE FROM task_run WHERE {where}", params).rowcount
 
 
+def _settle_cancelled_followup(connection, run_id: int) -> None:
+    row = connection.execute("SELECT task_key,followup_key FROM task_run WHERE id=?", (run_id,)).fetchone()
+    if row["task_key"] == "download-postprocess" and row["followup_key"]:
+        from .downloads import DownloadStore
+        DownloadStore.settle_cancelled_postprocess(connection, run_id)
+
+
 def _parse(value: str | None) -> datetime | None:
     if not value:
         return None
@@ -528,7 +535,7 @@ class TaskRunStore:
         delays = list(self.finish_retry_delays)
         while True:
             try:
-                done = self._update_active(run_id, assignments, values)
+                done = self._update_active(run_id, assignments, values, cancelled=status == "cancelled")
                 break
             except sqlite3.OperationalError as failure:
                 if not delays:
@@ -544,8 +551,7 @@ class TaskRunStore:
 
     # -- 后继（ADR-0040）--------------------------------------------------
 
-    def enqueue_followups(self, parent_run_id: int | None,
-                          followups) -> dict:
+    def enqueue_followups(self, parent_run_id: int | None, followups, *, on_queued=None) -> dict:
         """把一轮任务声明的后继写成 `pending` 行，返回这次入队的结果。
 
         `followups` 的每一项是 `(key, task_key, label)`，可再带 `code, params`：`key` 是这件事的
@@ -555,6 +561,7 @@ class TaskRunStore:
         （同一次声明里重复的也算），`truncated` 是超出 `MAX_FOLLOWUPS` 被截掉的，
         `depth_exceeded` 是这条链已经到 `MAX_FOLLOWUP_DEPTH` 层。调用方把这三个数
         放进父任务的摘要，活动页因此看得见「派了几条、丢了几条」。
+        `on_queued(connection, run_id)` 在入队事务内登记后继所属的业务记录。
         """
         result = {"queued": [], "duplicates": 0, "truncated": 0, "depth_exceeded": 0}
         items = list(followups or [])
@@ -604,6 +611,8 @@ class TaskRunStore:
                     result["duplicates"] += 1
                     continue
                 run_id = int(cursor.lastrowid)
+                if on_queued is not None:
+                    on_queued(connection, run_id)
                 initialize_speed(self, run_id, parent)
                 result["queued"].append(run_id)
         return result
@@ -674,6 +683,7 @@ class TaskRunStore:
                 if action == 'cancel':
                     connection.execute("UPDATE task_run SET status='cancelled',finished_at=?,heartbeat_at=? "
                                        "WHERE id=? AND status='pending'", (moment, moment, candidate['id']))
+                    _settle_cancelled_followup(connection, candidate['id'])
                 elif action != 'pause':
                     row = candidate
                     break
@@ -735,13 +745,15 @@ class TaskRunStore:
         return True
 
     def _update_active(self, run_id: int, assignments: list[str],
-                       values: list[object], *, timeout: float | None = None) -> bool:
+                       values: list[object], *, timeout: float | None = None, cancelled: bool = False) -> bool:
         marks = ",".join(f"'{name}'" for name in ACTIVE_STATUSES)
         with self.database.write_transaction(notify=False, timeout=timeout) as connection:
             cursor = connection.execute(
                 f"UPDATE task_run SET {','.join(assignments)} "
                 f"WHERE id=? AND status IN ({marks})",
                 [*values, run_id])
+            if cancelled and cursor.rowcount:
+                _settle_cancelled_followup(connection, run_id)
         return cursor.rowcount > 0
 
     # -- 启动恢复与回收 ----------------------------------------------------
@@ -868,19 +880,28 @@ class TaskRunStore:
             rows = connection.execute(sql, params).fetchall()
         return [_row(row) for row in rows]
 
-    def active_families(self) -> dict[int, list[tuple[int, str]]]:
+    def active_families(self, run_ids: list[int] | None = None) -> dict[int, list[tuple[int, str]]]:
         """每条自己或后代还在排在跑的任务 → 这一族里在排在跑的 `(id, status)`（含自己），按 id 排。
 
         键与 `live_ids` 相同。任务中心一页里每条在跑的任务都要问「族里谁还活着」：逐条递归查询、
         逐条开连接，几千条排队后继时一次轮询要好几秒；这里一条查询沿父链往上一次取齐。
         """
-        families: dict[int, list[tuple[int, str]]] = {}
-        with self.database.read_connection() as connection:
-            for ancestor, run_id, status in connection.execute(
-                    "WITH RECURSIVE up(ancestor, id, status) AS ("
+        if run_ids == []:
+            return {}
+        if run_ids is None:
+            query = ("WITH RECURSIVE up(ancestor, id, status) AS ("
                     "SELECT id, id, status FROM task_run WHERE status IN ('pending','running') "
                     "UNION SELECT t.parent_run_id, u.id, u.status FROM task_run t JOIN up u ON t.id=u.ancestor "
-                    "WHERE t.parent_run_id IS NOT NULL) SELECT ancestor, id, status FROM up ORDER BY ancestor, id"):
+                    "WHERE t.parent_run_id IS NOT NULL) SELECT ancestor, id, status FROM up ORDER BY ancestor, id")
+        else:
+            marks = ",".join("?" for _ in run_ids)
+            query = (f"WITH RECURSIVE family(ancestor, id, status) AS ("
+                     f"SELECT id, id, status FROM task_run WHERE id IN ({marks}) "
+                     "UNION SELECT f.ancestor, t.id, t.status FROM task_run t JOIN family f ON t.parent_run_id=f.id) "
+                     "SELECT ancestor, id, status FROM family WHERE status IN ('pending','running') ORDER BY ancestor, id")
+        families: dict[int, list[tuple[int, str]]] = {}
+        with self.database.read_connection() as connection:
+            for ancestor, run_id, status in connection.execute(query, run_ids or ()):
                 families.setdefault(int(ancestor), []).append((int(run_id), status))
         return families
 
@@ -937,13 +958,38 @@ class TaskRunStore:
                 "(SELECT 1 FROM task_run p WHERE p.id=t.parent_run_id)) AND NOT EXISTS "
                 f"(SELECT 1 FROM task_run c WHERE c.parent_run_id=t.id AND c.status IN ({active}))")
 
-    def finished_count(self) -> int:
+    @staticmethod
+    def _search_condition(q: str) -> tuple[str, list[object]]:
+        """任务中心查找框的条件与参数；空词不加条件。
+
+        一轮算命中，要么它自己、要么它派出的某条后继对得上：任务名（中英文名与 `task_key`）、
+        进度那一句、报错或结果摘要里出现这个词。任务名不是库里的列，先在登记表里找出名字对得上的
+        种类再按 `task_key` 筛。`%`、`_` 当普通字符。
+        """
+        needle = q.strip()
+        if not needle:
+            return "", []
+        folded = needle.casefold()
+        keys = [key for key in TASK_KEYS if folded in task_label(key).casefold()
+                or folded in interface_text.label(f"server:task.{key}", key, language="en").casefold()]
+        pattern = "%" + needle.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+        columns = ("task_key", "progress_label", "error", "result_summary")
+
+        def row(alias: str) -> str:
+            named = f" OR {alias}.task_key IN ({','.join('?' * len(keys))})" if keys else ""
+            return " OR ".join(f"{alias}.{column} LIKE ? ESCAPE '!'" for column in columns) + named
+        values = [*(pattern,) * len(columns), *keys]
+        return (f" AND ({row('t')} OR EXISTS (SELECT 1 FROM task_run s "
+                f"WHERE s.root_run_id=t.id AND ({row('s')})))", values * 2)
+
+    def finished_count(self, q: str = "") -> int:
+        search, values = self._search_condition(q)
         with self.database.read_connection() as connection:
             return connection.execute(
-                f"SELECT count(*) FROM task_run t WHERE {self._finished_condition()}").fetchone()[0]
+                f"SELECT count(*) FROM task_run t WHERE {self._finished_condition()}{search}", values).fetchone()[0]
 
     def finished_page(self, *, before: tuple[str, int] | None = None,
-                      limit: int = 50, offset: int = 0) -> tuple[list[TaskRun], bool]:
+                      limit: int = 50, offset: int = 0, q: str = "") -> tuple[list[TaskRun], bool]:
         """终态行按结束时刻从新到旧取一页，返回这一页和它后面还有没有更早的。
 
         排序键是 `(finished_at, id)` 而不是 `id`：开跑早、结束晚的长任务按 id 会落进
@@ -959,11 +1005,11 @@ class TaskRunStore:
         自动修复每分钟派一批，它们留在这里会占满第一页，「最近完成」就只剩一个「加载更早」。
         """
         size = max(1, min(int(limit), 500))
-        where = self._finished_condition()
-        values: list[object] = []
+        search, values = self._search_condition(q)
+        where = self._finished_condition() + search
         if before is not None:
             where += " AND (t.finished_at<? OR (t.finished_at=? AND t.id<?))"
-            values = [before[0], before[0], int(before[1])]
+            values = [*values, before[0], before[0], int(before[1])]
         columns = ",".join(f"t.{name}" for name in _COLUMNS.split(","))
         with self.database.read_connection() as connection:
             rows = connection.execute(

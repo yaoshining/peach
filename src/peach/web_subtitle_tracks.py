@@ -27,23 +27,47 @@ def _subtitle_rows(state, asset_id: int):
         rows = [dict(row) for row in subtitles.subtitles_for(connection, asset_id)]
     if asset.path:
         try:
-            rows.extend(_sidecar_rows(state, asset, rows))
+            rows = _with_sidecar_rows(state, asset, rows)
         except TimeoutError:
             pass
     return asset, rows
 
 
-def _sidecar_rows(state, asset, rows) -> list[dict]:
+def _with_sidecar_rows(state, asset, rows) -> list[dict]:
     video = bounded_normalized_path(asset.path)
     if not any(within_root(video, root) for root in state.media_engine.filesystem.allowed_roots):
-        return []
-    known = media_io.bounded(media_io.mount_key(video), lambda: {
-        str(normalized_path(row["path"])).casefold() for row in rows})
+        return rows
+    paths = media_io.bounded(media_io.mount_key(video), lambda: [normalized_path(row["path"]) for row in rows])
+    known = {str(path).casefold() for path in paths}
     # 列表一次、每条轨各一次都走这里；目录列举按视频路径缓存，网盘目录不每次列一遍。
     listings = getattr(state, "sidecar_listings", None)
     found = (listings.discover(video, VIDEO) if listings is not None
              else subtitles.discover_sidecars(video, VIDEO))
-    return [row for row in found if row["path"].casefold() not in known]
+    discovered = [row for row in found if row["path"].casefold() not in known]
+    return _prefer_current_paths(rows, paths, video.parent, discovered)
+
+
+def _prefer_current_paths(rows, paths, directory, discovered):
+    """旧版本搬目录后，当前目录的同名字幕沿用原轨道身份。"""
+    parent = str(directory).casefold()
+    current = {row["name"].casefold(): row["path"] for row in discovered}
+    stale = set()
+    for row, path in zip(rows, paths):
+        name = row["name"].casefold()
+        if str(path.parent).casefold() == parent:
+            current.setdefault(name, row["path"])
+        else:
+            stale.add(name)
+    replacements = {name: current[name] for name in stale & current.keys()}
+    merged = []
+    for row in (*rows, *discovered):
+        name = row["name"].casefold()
+        if name not in replacements:
+            merged.append(row)
+        elif (path := replacements[name]) is not None:
+            merged.append({**row, "path": path})
+            replacements[name] = None
+    return merged
 
 
 def _subtitle_path(state, asset, row) -> Path | None:

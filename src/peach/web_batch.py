@@ -30,6 +30,7 @@ from . import interface_text, junk, settings_file
 from .catalog_rules import duration_clusters, is_jav_code, normalise_code_key
 from .catalog_vocabulary import KEEP_DUPLICATES_NOTE, NOT_JUNK_NOTE
 from .config import GENERATED_DIR, LOCATION_ROOT_DECLARATIONS
+from .discovery_rules import file_browser_trash_path
 from .field_owners import USER_MANUAL, write_owned_fields
 from .media_sources import SCANNABLE_LOCATIONS
 from .personal_records import VANISHED, being_purged, delete_asset_rows, purging
@@ -162,8 +163,21 @@ def q_ads(contract: WebContract, limit=200, offset=0, kind="", status="pending",
 
 def _junk_table_rows(pool, kind, raw):
     from .table_filters import MEDIA_RANGE_READERS, filter_rows
+    # 搜索词与列筛选走同一份条件（`column_filters` 里的 `q`）：读取与「全部移入回收站」都经这里，
+    # 页面上看到的是搜索结果，整批处置动的也只能是这些。
+    needle = ""
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) and raw.strip() else raw
+    except ValueError:
+        parsed = None  # 格式不对的留给下面的列筛选解析报错。
+    if isinstance(parsed, dict) and "q" in parsed:
+        rest = {key: value for key, value in parsed.items() if key != "q"}
+        needle = str(parsed["q"] or "").strip().casefold()
+        # 列筛选解析认的是 JSON 文本：拆掉搜索词后原样交回去。
+        raw = json.dumps(rest, ensure_ascii=False) if rest else None
     # 评分缓存只读，媒体库归属与筛选字段属于这次请求。
-    rows = [dict(item) for item in pool if not kind or item["junk_kind"] == kind]
+    rows = [dict(item) for item in pool if (not kind or item["junk_kind"] == kind)
+            and (not needle or needle in f"{item.get('code') or ''} {item.get('name') or ''}".casefold())]
     _attach_library(rows)
     return filter_rows(rows, raw, {
         "library": lambda row: [row.get("library_id") or "none"],
@@ -663,7 +677,7 @@ def _blocked(asset_id, path, error: OSError | None = None, *, code: str | None =
     return {**item, "reason": error.strerror or str(error)}
 
 
-def stage_purge(rows, *, missing_only: bool = False) -> dict:
+def stage_purge(rows, *, missing_only: bool = False, deferred_direct: list | None = None) -> dict:
     """在写事务外处理媒体文件：核对路径与来源、stat、同目录隔离。
 
     本地文件同目录隔离，账本事务失败时恢复。rclone FUSE 直接删除，避免远端改名
@@ -674,6 +688,7 @@ def stage_purge(rows, *, missing_only: bool = False) -> dict:
     计数、评分等所有写入都排在后面。这一步不碰账本，`commit_purge` 在事务里复核后再删行。
 
     ``missing_only`` 删的只是账本行：文件还在（或答不上在不在）的行进 ``blocked``。
+    提供 ``deferred_direct`` 时，调用方完成最终复核与备份后再处理必须直接删除的行。
     """
     if missing_only:
         return _stage_missing_rows(rows)
@@ -716,6 +731,9 @@ def stage_purge(rows, *, missing_only: bool = False) -> dict:
                     raise OSError("not a regular file")
                 if media_stat is not None:
                     if _is_rclone_mount(original):
+                        if deferred_direct is not None:
+                            deferred_direct.append(row)
+                            continue
                         # 删了就收不回来：过了期限才删成的，这一行留着，资源同步下次按已消失处理。
                         _changed_within_deadline(key, original.unlink, None)
                     else:
@@ -859,9 +877,9 @@ def w_empty_trash(contract: WebContract):
     """永久清空回收站：只处理 disposal='trash' 的资产，其余一律不碰。"""
     contract.cache_bust()
     with contract.read_connection() as connection:
-        rows = connection.execute(
+        rows = [row for row in connection.execute(
             "SELECT id,location,path,snapshot_path FROM asset WHERE disposal='trash'",
-        ).fetchall()
+        ) if not file_browser_trash_path(row['path'])]
     # 这期间被还原出回收站的，事务里复核时留下，文件放回原处。
     outcome = _purge_outside_lock(contract, rows, eligible=lambda row: row["disposal"] == "trash")
     return _purge_receipt(contract, outcome, operation="empty-trash")
@@ -889,6 +907,8 @@ def _reject_ineligible_targets(operation: str, rows) -> None:
     """选中集合与操作对不上就拒绝整批，不做部分生效。"""
     if operation in {"restore", "delete"} and any(row["disposal"] not in DISPOSED for row in rows):
         raise ValueError("restore/delete is only allowed for recycle-bin or vanished assets")
+    if operation in {"restore", "delete"} and any(file_browser_trash_path(row['path']) for row in rows):
+        raise UserValueError('api.fileBrowser.restoreInBrowser')
     # 正在永久删除的那几部文件可能已经删了，还原只会留下空行。
     if operation == "restore" and being_purged(row["id"] for row in rows):
         raise UserValueError("errors.webBatch.purgingCannotRestore")
@@ -1230,7 +1250,12 @@ def q_duplicates(contract: WebContract, args):
     pending, kept = contract.cached_until_changed(
         "duplicate-groups", lambda: _duplicate_listing(contract), tables=DUPLICATE_TABLES)
     groups = kept if args.get("view") == "kept" else pending
-    window = [{**group, 'files': [dict(item) for item in group['files']]}
+    # 按番号或文件名找一组：任一份文件命中，整组留下；读数跟着筛选后的结果算。
+    needle = str(args.get("q") or "").strip().casefold()
+    if needle:
+        groups = [group for group in groups if any(
+            needle in f"{item.get('code') or ''}\n{item.get('name') or ''}".casefold() for item in group["files"])]
+    window =[{**group, 'files': [dict(item) for item in group['files']]}
               for group in groups[offset:offset + limit]]
     for group in window:
         for item in group['files']:

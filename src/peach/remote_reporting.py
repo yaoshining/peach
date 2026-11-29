@@ -15,6 +15,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from filelock import Timeout as FileLockTimeout
+
 from . import interface_text
 from .reporting_identity import event_metadata, machine_facts
 from .diagnostic_exceptions import media_details
@@ -46,7 +48,7 @@ LOCAL_EXCEPTION_TYPES = frozenset({
     ("peach.transcodes", "TranscodeCancelled"), ("peach.segments", "SegmentCancelled"),
     ("peach.browser_transport", "BrowserUnavailable"), ("peach.browser_transport", "ChallengeUnsolved"),
     ("peach.face_detect", "FaceModelUnavailable"), ("peach.avatar_watermark", "WatermarkModelUnavailable"),
-    ("starlette.requests", "ClientDisconnect"), ("filelock._error", "Timeout"),
+    ("starlette.requests", "ClientDisconnect"),
     ("httpx", "TimeoutException"),
 })
 # 磁盘与文件系统层的 SQLite 错误，以及下一轮会重试的锁争用。
@@ -247,10 +249,19 @@ def _new_client(target, *, envelope_gate=None, delivery_callback=None):
 
     return Client(dsn=target, transport=transport_class(gate, delivery_callback), default_integrations=False,
                   auto_enabling_integrations=False, auto_session_tracking=False,
-                  send_default_pii=False, include_local_variables=False, include_source_context=False,
+                  data_collection={
+                      "user_info": False, "http_bodies": [],
+                      "http_headers": {"request": {"mode": "off"}, "response": {"mode": "off"}},
+                      "cookies": {"mode": "off"}, "url_query_params": {"mode": "off"},
+                      "graphql": {"document": False, "variables": False},
+                      "gen_ai": {"inputs": False, "outputs": False},
+                      "mcp": {"inputs": False, "outputs": False},
+                      "database_query_data": False, "queues": False,
+                      "stack_frame_variables": False, "frame_context_lines": 0,
+                  },
                   send_client_reports=False, enable_backpressure_handling=False,
-                  enable_logs=False, enable_metrics=False, traces_sample_rate=0,
-                  profiles_sample_rate=0, transport_queue_size=10, shutdown_timeout=0,
+                  attach_stacktrace=False, traces_sample_rate=None,
+                  profile_session_sample_rate=0, transport_queue_size=10, shutdown_timeout=0,
                   before_send=final_event)
 
 
@@ -283,7 +294,7 @@ def _log_item(body, event, extra=None):
             "attributes": {key: _attribute(value) for key, value in attributes.items() if value != ""}}
 
 
-def _submit_telemetry(kind, items, config, current, target):
+def _submit_telemetry(kind, items, config, current, target, *, retry_on_limit=None):
     """日志与会话汇总组成一个信封交给同一传输；同意凭据只在信封头，闸门发送前移除。"""
     from sentry_sdk.envelope import Envelope, Item, PayloadRef
     from sentry_sdk.utils import format_timestamp
@@ -292,7 +303,10 @@ def _submit_telemetry(kind, items, config, current, target):
         from .reporting_delivery import record
         receipt = uuid.uuid4().hex
         permit = {**_permit(kind, config, current), "receipt": receipt}
+        if retry_on_limit is not None:
+            permit["diagnostic_counts"] = True
         envelope = Envelope(headers={"sent_at": format_timestamp(datetime.now(timezone.utc)), "peach_permit": permit})
+        envelope.peach_retry_on_limit = retry_on_limit
         logs = [item for item in items if "body" in item]
         if logs:
             envelope.add_item(Item(type="log", content_type="application/vnd.sentry.items.log+json",
@@ -304,8 +318,7 @@ def _submit_telemetry(kind, items, config, current, target):
         if client.transport is None:
             record(permit, receipt, {"status": "failed", "reason": "disabled"})
             return False
-        client.transport.capture_envelope(envelope)
-        return True
+        return client.transport.capture_envelope(envelope) is not False
 
 
 def _submit(kind, event, config, current, target):
@@ -383,6 +396,13 @@ def _code_location(values):
 
 def _count_logs(config, current, target):
     """计数日志带整数 `occurrence_count`，接收端可按诊断键、日期与版本直接求和，按代码位置对应到源码。"""
+    from . import diagnostic_frequency
+    revision = current["revision"]
+
+    def still_allowed():
+        choice = consent(config)
+        return not _disabled and choice["errors"] and choice["revision"] == revision
+
     def submit(counts):
         items = []
         for event in counts:
@@ -392,7 +412,12 @@ def _count_logs(config, current, target):
                      **({"exception_type": values[-1].get("type", "")} if values else {}),
                      **_code_location(values)}
             items.append(_log_item("Peach diagnostic count", event, extra))
-        return _submit_telemetry("errors", items, config, current, target)
+        def retry_on_limit():
+            due = diagnostic_frequency.retry_limited_counts(config, revision, counts, still_allowed)
+            if due is not None:
+                _schedule_frequency(config, due)
+
+        return _submit_telemetry("errors", items, config, current, target, retry_on_limit=retry_on_limit)
     return submit
 
 
@@ -505,7 +530,7 @@ def _expected_failure(stage, error, fields):
         return True
     if stage == "browser" and fields.get("error_name") == "AbortError":
         return True
-    if kinds & LOCAL_EXCEPTION_TYPES:
+    if isinstance(error, FileLockTimeout) or kinds & LOCAL_EXCEPTION_TYPES:
         return True
     if ("peach.sources.base", "SourceFailure") in kinds:
         return str(error.reason) in {"cloudflare_challenge", "ip_banned", "geo_restricted", "account_suspended", "auth_required",
@@ -673,9 +698,10 @@ def _shutdown():
         for config in configs:
             flush_counts(config, force=True)
         with _lock:
-            if _client is not None:
-                _client.flush(timeout=1)
-            close()
+            client = _client
+        if client is not None:
+            client.flush(timeout=1)
+        close()
     except Exception:
         pass
 

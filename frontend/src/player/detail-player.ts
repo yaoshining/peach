@@ -19,10 +19,11 @@ import { playerHost } from './host';
 import { mountImmersePlayer, type ImmersePlayerOptions } from './immerse-player';
 import { wirePlayerContextMenu } from './menu';
 import { detailPlayer, setDetailPlayer } from './registry';
-import { playbackKey, playbackPosition, stopPlaybackPosition, trackPlaybackPosition } from './progress';
+import { playbackKey, resolvePlaybackPosition, stopPlaybackPosition, trackPlaybackPosition } from './progress';
+import { mountVolumeMemory } from './volume-memory';
 import {
   averageBitrate, bufferedAhead, createBufferMeter, fmtLoadRate, fmtSpeed, PLAYER_PANEL_EVENT,
-  playerSpeedBits, playerStatsOverlayHtml, playerStatsPlot, pushPlayerStat, streamEntries,
+  playerRequestWaterfall, playerSpeedBits, playerStatsOverlayHtml, playerStatsPlot, pushPlayerStat, streamEntries,
 } from './stats';
 import { watchDecoding } from './decode-support';
 import {
@@ -38,8 +39,10 @@ import { interfaceLanguage, t } from '../i18n';
 export interface PlayerResume { time: number; autoplay: boolean }
 
 export interface DetailPlayerOptions {
+  released?: () => boolean;
   guidePreview?: boolean;
   playbackKey?: string;
+  nativeVolumeSignal?: AbortSignal;
   /** 给定片源（关注条目的 `/follow-stream`）；不给就按作品的来源解析。 */
   source?: PlayerSource;
   /** 播放出错时要不要查来源状态判脱盘。关注条目的片源不在本机来源里，不查。 */
@@ -94,9 +97,12 @@ export async function mountDetailPlayer(
   /* 拉不到就退回原生 video，和「页面里没有 videojs」是同一个兜底出口。 */
   let videojs;
   try { videojs = await ensureVideojs() } catch {
+    if (options.released?.()) return null;
     video.controls = true;
     if (options.guidePreview) return null;
+    if (options.nativeVolumeSignal) mountVolumeMemory(video, options.nativeVolumeSignal);
     source().then((next) => {
+      if (options.released?.()) return;
       video.addEventListener('loadedmetadata', () => {
         if (resume && resume.time > 0) video.currentTime = Math.min(resume.time, realDuration(video.duration) || resume.time);
       }, { once: true });
@@ -104,6 +110,7 @@ export async function mountDetailPlayer(
     }).catch(() => {});
     return null;
   }
+  if (options.released?.()) return null;
   const player = videojs(video, {
     controls: true, preload: 'metadata', language: interfaceLanguage, responsive: true,
     /* 海报与作品当前封面偏好一致，交给原生视频显示。 */
@@ -142,6 +149,9 @@ export async function mountDetailPlayer(
     }
   };
   const segmentedNow = () => String(player.currentSource()?.type || '').includes('mpegurl');
+  const requestStart = performance.now();
+  let previousWaterfall = '';
+  let previousPanel: HTMLElement | null = null;
   const session: PlayerSession = { chrome: null, ready: false, updateStats: () => {} };
   sessions.set(player, session);
   session.updateStats = () => {
@@ -188,8 +198,17 @@ export async function mountDetailPlayer(
       [t('catalog:playerStats.playbackTime'), `${fmtClock(video.currentTime)} / ${fmtClock(expected || player.duration())}`],
       [t('catalog:playerStats.date'), new Date().toLocaleString(interfaceLanguage)],
     ];
-    statsPanel.innerHTML = `<dl>${rows.map(([key, value, plot]) =>
+    statsPanel.querySelector('[data-player-stats-values]')!.innerHTML = `<dl>${rows.map(([key, value, plot]) =>
       `<dt>${esc(key)}</dt><dd${plot ? ' data-player-stats-metric=""' : ''}>${plot || ''}<span>${esc(value)}</span></dd>`).join('')}</dl>`;
+    const currentSource = player.currentSrc();
+    const source = currentSource ? new URL(currentSource, location.href) : null;
+    const timings = segmented && !options.source ? resources : source?.origin === location.origin
+      ? performance.getEntriesByName(source.href, 'resource') as PerformanceResourceTiming[] : [];
+    const waterfall = playerRequestWaterfall(timings.filter(entry => entry.startTime >= requestStart));
+    if (waterfall !== previousWaterfall || statsPanel !== previousPanel) {
+      statsPanel.querySelector('[data-player-waterfall-rows]')!.innerHTML = waterfall;
+      previousWaterfall = waterfall; previousPanel = statsPanel;
+    }
   };
   player.on(['loadstart', 'loadedmetadata', 'durationchange', 'error'], enforceDuration);
   let takeFallback: (error: unknown, failed: PlayerSource) => Promise<PlayerSource | null> = async () => null;
@@ -328,8 +347,18 @@ export function attachPlayerChrome(player: VjsPlayer, frame: HTMLElement): () =>
       statsTimer = setInterval(session.updateStats, 1000);
     };
     const closeStatsForOtherPanel = (event: Event) => { if ((event as CustomEvent<string>).detail !== 'stats') closeStats() };
+    const closeStatsOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      closeStats();
+      statsButton.focus();
+    };
+    statsPanel.addEventListener('keydown', closeStatsOnEscape);
     document.addEventListener(PLAYER_PANEL_EVENT, closeStatsForOtherPanel);
-    offPanels = () => document.removeEventListener(PLAYER_PANEL_EVENT, closeStatsForOtherPanel);
+    offPanels = () => {
+      statsPanel.removeEventListener('keydown', closeStatsOnEscape);
+      document.removeEventListener(PLAYER_PANEL_EVENT, closeStatsForOtherPanel);
+    };
   }
   const tech = player.el().querySelector('video');
   const stopAmbient = tech ? mountPlayerAmbient(tech) : () => {};
@@ -380,7 +409,8 @@ export function mountPlayer(video: HTMLVideoElement, options: MountPlayerOptions
   const frame = options.chrome === false ? null : video.parentElement;
   if (frame) preparePlayerFrame(frame, video);
   const key = playbackKey(kind, item, media?.index ?? null);
-  let detail: DetailPlayerOptions = { guidePreview, playbackKey: key, resume: guidePreview ? null : options.resume ?? { time: playbackPosition(key, item, host.settings().resumeRestartPercent), autoplay: false } };
+  const nativeVolume = new AbortController();
+  let detail: DetailPlayerOptions = { guidePreview, playbackKey: key, nativeVolumeSignal: nativeVolume.signal };
   if (kind === 'follow') {
     detail = {
       ...detail,
@@ -393,15 +423,32 @@ export function mountPlayer(video: HTMLVideoElement, options: MountPlayerOptions
     if (poster) video.poster = poster;
   }
   let player: VjsPlayer | null = null, released = false, detachChrome = () => {}, trackedVideo = video;
+  const resumeRequest = new AbortController();
   const release = () => {
     detachChrome();
     if (player && handedOff?.(player)) return;
+    nativeVolume.abort();
     stopPlaybackPosition(trackedVideo);
-    if (!player) { stopTelemetry(trackedVideo); return }
+    if (!player) {
+      stopTelemetry(trackedVideo);
+      if (trackedVideo.hasAttribute('src')) {
+        trackedVideo.pause();
+        trackedVideo.removeAttribute('src');
+        trackedVideo.load();
+      }
+      return;
+    }
     if (detailPlayer() === player) { setDetailPlayer(null); stopPlayerPanels() }
     disposePlayer(player);
   };
-  void mountDetailPlayer(item, video, guidePreview ? false : options.autoplay ?? host.settings().detailAutoplay, detail).then((mounted) => {
+  const mount = async () => {
+    const resume = guidePreview ? null : options.resume ?? {
+      time: await resolvePlaybackPosition(key, item, host.settings().resumeRestartPercent, resumeRequest.signal), autoplay: false,
+    };
+    return released ? null : mountDetailPlayer(item, video, guidePreview ? false : options.autoplay ?? host.settings().detailAutoplay,
+      { ...detail, resume, released: () => released });
+  };
+  void mount().then((mounted) => {
     player = mounted;
     // 挂载还没回来媒体区就换了：这一个一出来就拆掉。
     if (released) { release(); return }
@@ -422,5 +469,5 @@ export function mountPlayer(video: HTMLVideoElement, options: MountPlayerOptions
     if (frame) detachChrome = attachPlayerChrome(mounted, frame);
     onPlayer?.(mounted);
   });
-  return () => { released = true; release() };
+  return () => { released = true; resumeRequest.abort(); release() };
 }

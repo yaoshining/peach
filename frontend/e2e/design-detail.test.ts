@@ -4,7 +4,7 @@ import { describe, it } from 'node:test';
 import type { Browser, Page } from 'playwright-core';
 import { DETAIL, openFollowFeed } from './follow-fixture.ts';
 import { settle, visit, VIEWPORTS, type Viewport, type Visit } from './harness.ts';
-import { muteVideos, openImmerse, pickClips, pinQueue, settledClip } from './immerse-fixture.ts';
+import { assertLandscapeActions, muteVideos, openImmerse, pickClips, pinQueue, settledClip } from './immerse-fixture.ts';
 import { ITEM, openItemPage } from './item-fixture.ts';
 import { DESKTOP, MOBILE, tokenColor, installDesignBrowser } from './design-fixture.ts';
 
@@ -104,22 +104,30 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
     }
   });
 
-  it('关注详情标题：来源外链标与标题第一行同心，标题折行时仍贴第一行', { timeout: 60_000 }, async () => {
+  it('关注详情的标题工具使用馆藏按钮尺寸', { timeout: 60_000 }, async () => {
     const opened = await openFollowFeed(browser, `/posts/${DETAIL.gallery}`, DESKTOP,
       { ready: '#stage [data-follow-origin]' });
     try {
-      const page = opened.page;
-      const measure = () => page.evaluate(() => {
-        const name = document.querySelector('#stage [data-follow-detail-name]')!;
-        const mark = document.querySelector('#stage [data-follow-origin] svg')!.getBoundingClientRect();
-        return { line: name.getBoundingClientRect().top + parseFloat(getComputedStyle(name).lineHeight) / 2,
-          mark: (mark.top + mark.bottom) / 2 };
-      });
-      const single = await measure();
-      assert.ok(Math.abs(single.mark - single.line) <= 0.5, `外链标与标题第一行不同心：${JSON.stringify(single)}`);
-      await page.evaluate(() => { document.querySelector('#stage [data-follow-detail-name]')!.textContent = '很长的标题'.repeat(12) });
-      const wrapped = await measure();
-      assert.ok(Math.abs(wrapped.mark - wrapped.line) <= 0.5, `标题折行后外链标离开了第一行：${JSON.stringify(wrapped)}`);
+      const library = await openItemPage(browser, `/assets/${ITEM.plain}`, DESKTOP);
+      try {
+        const read = (page: Page, selector: string) => page.locator(`#stage [data-title-tools] ${selector}`).evaluate(button => {
+          const title = button.closest('[data-item-title]')!.querySelector('[data-detail-title]')!;
+          const style = getComputedStyle(button);
+          return {
+            bounds: [style.width, style.height, style.borderRadius],
+            belowTitle: button.getBoundingClientRect().top >= title.getBoundingClientRect().bottom,
+            clamp: getComputedStyle(title).webkitLineClamp,
+          };
+        });
+        const expected = await read(library.page, '[data-item-edit-open]');
+        assert.equal(expected.belowTitle, true);
+        assert.equal(expected.clamp, '2');
+        assert.deepEqual(await read(opened.page, '[data-follow-origin]'), expected);
+        assert.deepEqual(await read(opened.page, '[data-follow-tags-edit]'), expected);
+        assert.deepEqual(await read(opened.page, '[data-follow-media-hide]'), expected);
+      } finally {
+        await library.close();
+      }
     } finally {
       await opened.close();
     }
@@ -725,7 +733,7 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
     bar: '[data-immerse-bar]', close: '[data-immerse-close]',
   };
 
-  it('沉浸模式桌面照 Shorts 三段：9:16 舞台居中、动作列贴舞台右侧 12px、作者标题在左下；横片换成 16:9，动作列收进框里；浅色主题下仍是深色层', { timeout: 90_000 }, async () => {
+  it('桌面沉浸的横竖舞台居中，右侧留 12px 给动作列，横片的动作列垂直居中，浅色主题下仍是深色层', { timeout: 90_000 }, async () => {
     const opened = await visit(browser, '/', DESKTOP);
     try {
       const { page } = opened;
@@ -807,7 +815,7 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
       await settledClip(page);
       const landscape = await rectsOf(page, IMMERSE);
       assert.deepEqual(landscape.stage, { left: 230.4, top: 169.6, right: 1049.6, bottom: 630.4, width: 819.2, height: 460.8 });
-      assert.deepEqual([landscape.actions.right, landscape.actions.bottom], [1037.6, 612.4]);
+      await assertLandscapeActions(page);
       assert.equal(landscape.ui.width, 404.8);
 
       await page.evaluate(() => { document.documentElement.dataset.theme = 'light' });

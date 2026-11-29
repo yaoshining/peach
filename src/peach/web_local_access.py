@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import ipaddress
 import os
+from urllib.parse import urlsplit
 
 from fastapi import Request
 
-from . import distribution, tunnel
+from . import distribution, listening, tunnel
+
+from .ai_endpoints import is_private_lan
 
 
 def managed_configuration() -> bool:
@@ -18,6 +21,63 @@ def managed_configuration() -> bool:
 def tunnel_forwarded(request: Request) -> bool:
     """隧道转发请求按公网来源处理。"""
     return tunnel.from_edge(getattr(request.app.state, "tunnel", None), request.headers)
+
+
+def loopback_client(request: Request) -> bool:
+    """只认直接连接本机回环地址的请求，不把代理连接算作本机操作。"""
+    if not request.client or tunnel_forwarded(request):
+        return False
+    if any(header.startswith("x-forwarded-") or header in {"forwarded", "cf-connecting-ip"}
+           for header in request.headers):
+        return False
+    try:
+        return (ipaddress.ip_address(request.client.host).is_loopback
+                and listening.is_loopback(request.url.hostname or ""))
+    except ValueError:
+        return False
+
+
+def _ai_local_address(host: str) -> bool:
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        address = address.ipv4_mapped
+    return address.is_loopback or address.is_link_local or is_private_lan(address)
+
+
+def private_ai_client(request: Request, *, allow_lan_host: bool = True) -> bool:
+    """已保存的 AI 连接要求私网连接，局域网 DNS 名须显式配置并使用 HTTPS。"""
+    if (not request.client or not _ai_local_address(request.client.host) or tunnel_forwarded(request)
+            or any(header == "forwarded" or header.startswith(("x-forwarded-", "cf-")) for header in request.headers)):
+        return False
+    settings = request.app.state.settings
+    mdns = (getattr(settings, "mdns_name", "") or "").lower().rstrip(".").removesuffix(".local")
+    public = (getattr(settings, "tunnel_hostname", "") or "").lower().rstrip(".")
+    lan_host = os.environ.get("PEACH_AI_LAN_HOST", "").strip().lower().rstrip(".") if allow_lan_host else ""
+    if not tunnel.HOSTNAME_RE.fullmatch(lan_host):
+        lan_host = ""
+
+    def private_host(host, scheme):
+        host = (host or "").lower().rstrip(".")
+        return host != public and (
+            host == "localhost" or (bool(mdns) and host == mdns + ".local")
+            or _ai_local_address(host) or (bool(lan_host) and host == lan_host and scheme == "https")
+        )
+
+    try:
+        if not private_host(request.url.hostname, request.url.scheme):
+            return False
+        for header in ("origin", "referer"):
+            value = request.headers.get(header)
+            if value and value != "null":
+                source = urlsplit(value)
+                if not private_host(source.hostname, source.scheme):
+                    return False
+    except ValueError:
+        return False
+    return True
 
 
 def local_client(request: Request) -> bool:
