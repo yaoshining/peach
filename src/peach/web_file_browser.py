@@ -117,16 +117,32 @@ def _rows(connection, location, original, directory):
         f'SELECT a.id,a.path,a.disposal,a.disposal_reason FROM asset a WHERE {clause} ORDER BY a.id', values)]
 
 
+def _subtitle_paths(connection, location, folder):
+    clause, values = path_predicate(location, folder, alias='s')
+    return [tuple(row) for row in connection.execute(
+        f'SELECT s.id,s.path FROM asset_subtitle s WHERE {clause} ORDER BY s.id', values)]
+
+
+def _move_subtitle_paths(connection, location, original, destination, before):
+    if before != _subtitle_paths(connection, location, original):
+        raise UserValueError('api.fileBrowser.changed')
+    source, target = PureWindowsPath(original), PureWindowsPath(destination)
+    connection.executemany('UPDATE asset_subtitle SET path=? WHERE id=?',
+                           ((str(target / PureWindowsPath(path).relative_to(source)), subtitle_id)
+                            for subtitle_id, path in before))
+
+
 def _with_path_change(contract, root, changed, source, target, directory, operation, previous=None):
     original, destination = _location(root, source), _location(root, target)
     same_name = original.casefold() == destination.casefold()
     with contract.read_connection() as connection:
         before = _rows(connection, root['location'], original, directory)
+        subtitle_paths = _subtitle_paths(connection, root['location'], original) if directory else None
         if not same_name and _rows(connection, root['location'], destination, directory):
             raise UserValueError('api.fileBrowser.catalogConflict')
     changed('move', source, target, directory)
     try:
-        if before:
+        if before or directory:
             with contract.write_transaction() as connection:
                 if before != _rows(connection, root['location'], original, directory) or (
                         not same_name and _rows(connection, root['location'], destination, directory)):
@@ -140,6 +156,8 @@ def _with_path_change(contract, root, changed, source, target, directory, operat
                         disposal, reason = previous.get(str(asset_id), (None, None))
                     connection.execute('UPDATE asset SET path=?,name=?,disposal=?,disposal_reason=? WHERE id=?',
                                        (new_path, ntpath.basename(new_path), disposal, reason, asset_id))
+                if subtitle_paths is not None:
+                    _move_subtitle_paths(connection, root['location'], original, destination, subtitle_paths)
     except (sqlite3.Error, UserFacingError) as cause:
         try:
             changed('move', target, source, directory)

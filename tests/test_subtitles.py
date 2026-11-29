@@ -440,6 +440,39 @@ class SubtitleApiTests(unittest.TestCase):
             (self.media / "ABP-758.srt").unlink()
             self.assertEqual(client.get(original["src"]).status_code, 404)
 
+    def test_a_stale_registered_track_uses_its_current_directory_copy(self):
+        original = self.media / "ABP-758.chs.srt"
+        moved = self.media / "moved"
+        moved.mkdir()
+        moved_video = self.video.rename(moved / self.video.name)
+        moved_subtitle = original.rename(moved / original.name)
+        with closing(sqlite3.connect(self.db)) as connection, connection:
+            connection.execute("UPDATE asset SET path=? WHERE id=1", (str(moved_video),))
+
+        for already_registered in (False, True):
+            with self.subTest(already_registered=already_registered):
+                if already_registered:
+                    with closing(sqlite3.connect(self.db)) as connection, connection:
+                        connection.execute(
+                            "INSERT INTO asset_subtitle(asset_id,location,path,name,language,format,"
+                            "size,mtime,pairing,first_seen,last_seen) "
+                            "SELECT asset_id,location,?,name,language,format,size,mtime,pairing,first_seen,last_seen "
+                            "FROM asset_subtitle WHERE id=1", (str(moved_subtitle),))
+                with self._client() as client:
+                    tracks = client.get("/api/assets/1/subtitles").json()["subtitles"]
+                    selected = [track for track in tracks if track["name"] == original.name]
+                    self.assertEqual(len(selected), 1)
+                    track = selected[0]
+                    self.assertTrue(track["playable"])
+                    self.assertEqual(track["legacy_id"], "sidecar:1")
+                    response = client.get(track["src"])
+                    self.assertEqual(response.status_code, 200)
+                    self.assertIn("简体台词", response.text)
+
+        with closing(sqlite3.connect(self.db)) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT path FROM asset_subtitle WHERE id=1").fetchone()[0], str(original))
+
     def test_a_stuck_media_folder_answers_with_ledger_tracks_within_the_deadline(self):
         """网盘目录答不上：列表只回账本登记的字幕，正文按读不到回；都不把请求挂住，也不缓存这次结果。"""
         from peach.web_subtitle_tracks import _subtitle_bytes, _subtitle_rows

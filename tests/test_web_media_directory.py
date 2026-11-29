@@ -2,7 +2,7 @@
 import json
 import os
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from stat import FILE_ATTRIBUTE_REPARSE_POINT
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -118,6 +118,72 @@ class MediaDirectoryTests(unittest.TestCase):
                 web_file_browser.w_file_browser(self.contract, {**request, 'name': name})
         with self.assertRaises(UserValueError):
             web_file_browser.w_file_browser(self.contract, {**request, 'operation': 'move', 'destination': '../outside'})
+
+    def test_directory_mutations_keep_registered_subtitles_with_the_moved_tree(self):
+        (self.folder / 'child' / 'nested.srt').write_text('subtitle', encoding='utf-8')
+        (self.folder / 'child' / 'orphan.srt').touch()
+        (self.media / 'destination').mkdir()
+        with self.contract.write_transaction() as connection:
+            connection.executemany(
+                "INSERT INTO asset_subtitle(id,asset_id,location,path,name,format,pairing,first_seen,last_seen) "
+                "VALUES(?,?,'local',?,?,'srt',?,'today','today')", [
+                    (10, 2, 'R:/Media/series/child/nested.srt', 'nested.srt', 'exact'),
+                    (11, None, r'R:\Media\series\child\orphan.srt', 'orphan.srt', 'orphan'),
+                    (12, None, r'R:\Media\series\child-other\other.srt', 'other.srt', 'orphan'),
+                ])
+
+        def write(operation, relative, **params):
+            result = web_file_browser.w_file_browser(self.contract, {
+                'root': 'local', 'relative': relative, 'operation': operation, **params,
+            })['items'][0]
+            self.assertTrue(result['ok'], result)
+            return result
+
+        def registered_subtitles():
+            with self.contract.read_connection() as connection:
+                return [tuple(row) for row in connection.execute(
+                    'SELECT id,asset_id,path FROM asset_subtitle ORDER BY id')]
+
+        def assert_registered(directory):
+            self.assertEqual(registered_subtitles(), [
+                (10, 2, directory + r'\nested.srt'),
+                (11, None, directory + r'\orphan.srt'),
+                (12, None, r'R:\Media\series\child-other\other.srt'),
+            ])
+
+        child = {'name': 'child', 'directory': True}
+        renamed = {**child, 'name': 'renamed'}
+        write('rename', 'series', name='renamed', entries=[child])
+        assert_registered(r'R:\Media\series\renamed')
+        write('move', 'series', destination='destination', entries=[renamed])
+        assert_registered(r'R:\Media\destination\renamed')
+        trashed = write('trash', 'destination', entries=[renamed])
+        assert_registered(str(PureWindowsPath(r'R:\Media\.peach-file-trash') / trashed['id'] / 'renamed'))
+        write('restore', 'destination', ids=[trashed['id']])
+        assert_registered(r'R:\Media\destination\renamed')
+        self.assertEqual((self.media / 'destination' / 'renamed' / 'nested.srt').read_text(encoding='utf-8'),
+                         'subtitle')
+
+    def test_directory_move_rolls_back_on_a_subtitle_path_conflict(self):
+        (self.folder / 'child' / 'nested.srt').touch()
+        with self.contract.write_transaction() as connection:
+            paths = (r'R:\Media\series\child\nested.srt', r'R:\Media\series\renamed\nested.srt')
+            connection.executemany(
+                "INSERT INTO asset_subtitle(location,path,name,format,pairing,first_seen,last_seen) "
+                "VALUES('local',?,'nested.srt','srt','orphan','today','today')", ((path,) for path in paths))
+        result = web_file_browser.w_file_browser(self.contract, {
+            'root': 'local', 'relative': 'series', 'operation': 'rename', 'name': 'renamed',
+            'entries': [{'name': 'child', 'directory': True}],
+        })['items'][0]
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['message_code'], 'api.fileBrowser.catalogRolledBack')
+        self.assertTrue((self.folder / 'child' / 'nested.srt').is_file())
+        self.assertFalse((self.folder / 'renamed').exists())
+        with self.contract.read_connection() as connection:
+            self.assertEqual(connection.execute('SELECT path FROM asset WHERE id=2').fetchone()[0],
+                             r'R:\Media\series\child\nested.mp4')
+            self.assertEqual(tuple(row[0] for row in connection.execute(
+                'SELECT path FROM asset_subtitle ORDER BY id')), paths)
 
     def test_roots_are_returned_without_touching_any_mount(self):
         result = self.read()
