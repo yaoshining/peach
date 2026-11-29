@@ -82,14 +82,16 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(f.key,old_key)
             self.assertEqual((await f.read(c.BLOCK_SIZE))[:7],b'CHANGED')
 
-    async def test_capacity_lru_and_private_files(self):
+    async def test_capacity_lru_and_posix_permissions(self):
         self.cache.max_bytes=c.BLOCK_SIZE
         async with c.open_cached(self.source,self.cache) as f:
             await f.read(2*c.BLOCK_SIZE)
         blocks=list(self.cache.directory.glob('*.block'))
         self.assertEqual(sum(p.stat().st_size for p in blocks),c.BLOCK_SIZE)
         self.assertEqual(len(blocks),1)
-        self.assertEqual(blocks[0].stat().st_mode & 0o777,0o600)
+        # Windows 使用目录 ACL，st_mode 不反映文件的访问控制。
+        if os.name != 'nt':
+            self.assertEqual(blocks[0].stat().st_mode & 0o777,0o600)
 
     async def test_failed_initial_scan_retries_before_enforcing_capacity(self):
         self.cache.directory.mkdir()
