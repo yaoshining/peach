@@ -3,6 +3,7 @@ import json
 import os
 import tempfile
 import unittest
+from ipaddress import IPv4Address
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -323,8 +324,6 @@ class AILibraryTests(unittest.TestCase):
 
         request = self._ai_request
 
-        from ipaddress import IPv4Address
-
         private_host = str(IPv4Address(bytes((192, 168, 0, 2))))
         private_peer = str(IPv4Address(bytes((192, 168, 0, 3))))
         public_requests = (
@@ -355,7 +354,7 @@ class AILibraryTests(unittest.TestCase):
         from peach import routes_api
 
         host = "peach.home.arpa"
-        peer = "10.0.0.3"
+        peer = str(IPv4Address(bytes((10, 0, 0, 3))))
         trusted = self._ai_request(host, peer, (("referer", f"https://{host}/search"),))
         with patch.dict(os.environ, {"PEACH_AI_LAN_HOST": "", "PEACH_HEADLESS_MANAGED": "1"}), \
              patch.object(routes_api, "authenticated_client", return_value=True) as authenticated:
