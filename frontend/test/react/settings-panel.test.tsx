@@ -19,7 +19,10 @@ import { createSettingsStore } from '../../src/settings-store';
 import { DEFAULT_SFW_SHORTCUT, parseShortcut, type Shortcut } from '../../src/keyboard-shortcut';
 import { FOLLOW_INITIAL_RANGE_OPTIONS } from '../../src/application/initial-follow-ranges';
 
-import { click, pending, settle } from './render';
+import { choose, click, pending, settle } from './render';
+
+const selectButton = (panel: ParentNode, id: string) =>
+  panel.querySelector<HTMLButtonElement>(`#${id} button[aria-haspopup="listbox"]`);
 
 notifyManager.setScheduler((notify) => notify());
 
@@ -84,6 +87,7 @@ afterEach(async () => {
 function shellActions(): ShellActions {
   return {
     openItem: vi.fn(), openEntity: vi.fn(), openTag: vi.fn(), openTasteSignal: vi.fn(), navigate: vi.fn(),
+    playSavedFilter: vi.fn(),
     openManage: vi.fn(), managePath: vi.fn(() => ''), openFollow: vi.fn(), receipt: vi.fn(), toast: vi.fn(),
     failure: vi.fn(), revealSource: vi.fn(async () => ''), reopenTutorial: vi.fn(async () => {}),
     routeReview: vi.fn(),
@@ -108,12 +112,13 @@ async function connect(r: Loaded) {
 }
 
 const settings = (): PanelSettings => ({
-  theme: 'system', uiSounds: true, homeGlow: { ...normalizeHomeGlow(null), on: true, preset: 'ash' }, accent: 'blue',
+  theme: 'system', localAppearance: false, uiSounds: true, homeGlow: { ...normalizeHomeGlow(null), on: true, preset: 'ash' }, accent: 'blue',
   sidebarOrder: [''], batchSize: 60, defaultSort: 'seed', defaultSortDirection: '', groupCollapse: true,
   javImage: 'cover', performerNameLanguage: 'zh-CN', interfaceLanguage: 'zh-CN', systemLanguage: null, feedAutoScroll: true, feedLimit: 12, feedHideGroupCompilations: true, feedHideSoloCompilations: false,
   feedHideExcerpts: true, hoverDelaySeconds: 5, hoverPreview: true, touchGestures: true, holdRate: 2, swipeMinutes: 20, doubleTapPercent: 35, autoFullscreen: false, detailAutoplay: false, autoChineseSubtitles: false, afterPlayback: 'next', resumeRestartPercent: 5, miniplayer: true, seekSeconds: 10,
   relatedLimit: 24, searchHistoryLimit: 10, followInitialDays: 30, avatarRefreshDays: 90, faviconRefreshDays: 365,
-  feedNewRows: true, homeShortsLimit: 18, homeTiers: true, homePreviewOnly: false, completionPrompt: true, searchRecommendations: true, ingestNotices: true,
+  feedNewRows: true, homeShortsLimit: 18, homeTiers: true, homePreviewOnly: false, containHomeScroll: false,
+  completionPrompt: true, searchRecommendations: true, ingestNotices: true, showFeedbackButton: true,
 });
 
 /** 壳 `settingsHost()` 交进来的那一份。 */
@@ -195,9 +200,9 @@ describe('设置面板与壳的接缝', () => {
       }
     };
     const panel = await open(current, 'JAV 与新作');
-    const field = panel.querySelector<HTMLElement & { value: string }>('#performerNameLanguageSetting > div')!;
-    expect(field.value).toBe('zh-CN');
-    await act(async () => { field.value = 'ja'; field.dispatchEvent(new Event('change', { bubbles: true })) });
+    const field = () => selectButton(panel, 'performerNameLanguageSetting');
+    expect(field()?.textContent).toBe('中文化（译名）');
+    await choose(field(), '日语原文');
     expect(writes).toEqual([{ performerNameLanguage: 'ja' }]);
     expect(names.nameLanguage()).toBe('zh-CN');
     expect(current.value.performerNameLanguage).toBe('zh-CN');
@@ -206,7 +211,7 @@ describe('设置面板与壳的接缝', () => {
     await settle();
     expect(names.nameLanguage()).toBe(success ? 'ja' : 'zh-CN');
     expect(current.value.performerNameLanguage).toBe(success ? 'ja' : 'zh-CN');
-    expect(field.value).toBe(success ? 'ja' : 'zh-CN');
+    expect(field()?.textContent).toBe(success ? '日语原文' : '中文化（译名）');
     expect(failure).toHaveBeenCalledTimes(success ? 0 : 1);
   });
   it.each([true, false])('界面语言存进数据库，保存成功=%s 时才交壳对账', async (success) => {
@@ -222,10 +227,10 @@ describe('设置面板与壳的接缝', () => {
     const failure = vi.fn();
     current.host.failure = failure;
     const panel = await open(current, '外观与导航');
-    const field = panel.querySelector<HTMLElement & { value: string }>('#interfaceLanguageSetting > div')!;
-    expect(field.value).toBe('zh-CN');
+    const field = selectButton(panel, 'interfaceLanguageSetting');
+    expect(field?.textContent).toBe('简体中文');
     synced.length = 0; // 打开面板时的那一次对账不算
-    await act(async () => { field.value = 'en'; field.dispatchEvent(new Event('change', { bubbles: true })) });
+    await choose(field, 'English');
     expect(writes).toEqual([{ interfaceLanguage: 'en' }]);
     expect(synced).toEqual([]);
     await answer.release({ ok: success, status: success ? 200 : 500,
@@ -251,7 +256,7 @@ describe('设置面板与壳的接缝', () => {
       .toEqual(['settings-group-1', 'settings-group-1', 'settings-group-2']);
     const headings = (index: number) => [...panel.querySelectorAll(`#settings-group-${index} [data-settings-subheading]`)]
       .map((node) => node.textContent);
-    expect([headings(1), headings(2)]).toEqual([['作品列表', '播放'], ['作品显示', '新作显示']]);
+    expect([headings(1), headings(2)]).toEqual([['作品列表', '首页', '播放'], ['作品显示', '新作显示']]);
     /* 转码方式是运行 Peach 那台电脑的服务配置，在 Peach 配置里，弹窗里没有这一行（ADR-0103）。 */
     expect(panel.querySelector('#playbackAccelerationSetting')).toBeNull();
     const entry = panel.querySelector<HTMLButtonElement>('[data-settings-service] button')!;
@@ -348,9 +353,9 @@ describe('设置面板与壳的接缝', () => {
   it('画面手势：长按倍速、拖动幅度与双击区落进偏好；关掉手势后两项数值收起，长按倍速留着', async () => {
     const current = await setup();
     const panel = await open(current, '浏览与播放');
-    const rate = panel.querySelector<HTMLElement & { value: string }>('#holdRateSetting > div')!;
-    expect(rate.value).toBe('2');
-    await act(async () => { rate.value = '3'; rate.dispatchEvent(new Event('change', { bubbles: true })) });
+    const rate = selectButton(panel, 'holdRateSetting');
+    expect(rate?.textContent).toBe('2×');
+    await choose(rate, '3×');
     const swipe = panel.querySelector<HTMLInputElement>('#swipeMinutesSetting input[type=number]')!;
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(swipe, '10');
@@ -371,11 +376,11 @@ describe('设置面板与壳的接缝', () => {
   it('播完之后与接近片尾从头播：只落盘，不报效果；关掉片尾从头播就是 0', async () => {
     const current = await setup();
     const panel = await open(current, '浏览与播放');
-    const field = panel.querySelector<HTMLElement & { value: string }>('#afterPlaybackSetting > div')!;
-    expect(field.value).toBe('next');
+    const field = selectButton(panel, 'afterPlaybackSetting');
+    expect(field?.textContent).toBe('顺序播放');
     current.changed.mockClear();
     current.save.mockClear();
-    await act(async () => { field.value = 'shuffle'; field.dispatchEvent(new Event('change', { bubbles: true })) });
+    await choose(field, '随机播放');
     expect([current.value.afterPlayback, current.save.mock.calls.length, effects(current.changed)]).toEqual(['shuffle', 1, []]);
 
     const input = panel.querySelector<HTMLInputElement>('#resumeRestartSetting input[type=number]')!;
@@ -436,8 +441,9 @@ describe('设置面板与壳的接缝', () => {
     const current = await setup();
     const panel = await open(current);
     const contrast = panel.querySelector<HTMLInputElement>('#glassContrastSetting')!;
-    expect([contrast.getAttribute('role'), panel.querySelector('label[for="glassContrastSetting"] b')?.textContent])
-      .toEqual(['switch', '增加对比度']);
+    expect([contrast.getAttribute('role'), contrast.getAttribute('aria-label')]).toEqual(['switch', '增加对比度']);
+    expect(contrast.labels?.[0]?.querySelector('b')?.textContent).toBe('增加对比度');
+    expect(panel.querySelector(`#${contrast.getAttribute('aria-describedby')}`)?.textContent).toBeTruthy();
     await click(contrast);
     expect(current.setHighContrast.mock.calls).toEqual([[true]]);
     await close(current);

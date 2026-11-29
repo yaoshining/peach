@@ -19,6 +19,7 @@
  * 点击的分流：多选与修饰键优先，然后是打开、实体链接、未归属、
  * 标签，其余落到整张卡上就是打开。 */
 import { memo, useCallback, useRef, useState, type CSSProperties, type MouseEvent, type ReactNode } from 'react';
+import { hasSelectionModifier } from '../../selection';
 import { cardRatio as layoutRatio } from '@peach/appearance';
 import {
   cardArtwork, cardIdentity, entityAvatar, frameArtwork, relayoutCovers, releaseHover, wireHover,
@@ -223,7 +224,7 @@ function VideoCard({ item, variant, layout, selected, selectMode, seekSeconds, h
     if (card.current && card.current !== el) releaseHover(card.current);
     card.current = el;
     if (el && (!current.medium || current.medium === 'video')) wireHover(el, current);
-  }, [item.id, item.location, item.has_thumb, item.medium]);
+  }, [item.id, item.location, item.cost, item.has_thumb, item.medium]);
 
   /* 按画幅筛的列表里，接口只算同画幅的卷与版本，组可能只剩一卷或一个版本：那张卡就是这一个
      文件自己，不叠纸边、不标卷数或版本数。 */
@@ -274,7 +275,7 @@ function VideoCard({ item, variant, layout, selected, selectMode, seekSeconds, h
     if (target.closest('[data-media-reason-dialog]')) return;
     const el = card.current;
     if (!el) return;
-    if (selectMode || event.shiftKey || event.ctrlKey || event.metaKey) {
+    if (selectMode || hasSelectionModifier(event)) {
       event.preventDefault();
       actions.toggleSelection(item.id, event.shiftKey);
       return;
@@ -350,7 +351,7 @@ function VideoCard({ item, variant, layout, selected, selectMode, seekSeconds, h
       data-jav-item={item.is_jav ? '' : undefined}
       data-part-seed={parts ? parts.seed_id : undefined} data-stacked={stacked ? '' : undefined}
       data-pending-delete={trash ? '' : undefined} data-jav-card={trash ? '' : undefined} data-selected={selected ? '' : undefined}
-      onClick={click} onMouseDown={suppressShiftTextSelection}
+      {...(selectMode ? undefined : context.touchProps)} onClick={click} onMouseDown={suppressShiftTextSelection}
       onContextMenu={event => context.onContextMenu(event, contextProps)} onKeyDown={event => context.onKeyDown(event, contextProps)}>
       {context.menu}
       <button type="button" data-media-open="" data-open=""
@@ -396,7 +397,7 @@ function ResourceCard({ item, selected, selectMode, helpers, actions, onOpen }: 
   const glyph = image ? 'pics' : shortcut ? 'globe' : 'hard-drive';
   const click = (event: MouseEvent<HTMLElement>) => {
     if (!card.current) return;
-    if (selectMode || event.shiftKey || event.ctrlKey || event.metaKey) {
+    if (selectMode || hasSelectionModifier(event)) {
       event.preventDefault();
       actions.toggleSelection(item.id, event.shiftKey);
       return;
@@ -406,7 +407,7 @@ function ResourceCard({ item, selected, selectMode, helpers, actions, onOpen }: 
   return (
     <article ref={card} data-media-card="" data-id={item.id} data-variant="resource" data-medium={item.medium || 'other'}
       data-pending-delete={trash ? '' : undefined} data-jav-card={trash ? '' : undefined} data-selected={selected ? '' : undefined}
-      onClick={click} onMouseDown={suppressShiftTextSelection}
+      {...(selectMode ? undefined : context.touchProps)} onClick={click} onMouseDown={suppressShiftTextSelection}
       onContextMenu={event => context.onContextMenu(event, contextProps)} onKeyDown={event => context.onKeyDown(event, contextProps)}>
       {context.menu}
       <div data-media-pic="" style={{ '--card-ratio': String(16 / 9) } as CSSProperties}>

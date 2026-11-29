@@ -40,6 +40,7 @@ from pathlib import Path
 from . import interface_text
 from .fsutil import atomic_write_text
 from .migrations import plan as migration_plan, sqlite_backup, upgrade as migration_upgrade
+from .migrations import readonly_uri
 from .task_stages import stage as stage_fields
 from .user_messages import UserFacingError, nested_message
 
@@ -168,7 +169,7 @@ def integrity(db: Path, *, foreign_keys: bool = False) -> str | dict:
     """`"ok"`，或者没通过的原因：SQLite `integrity_check` 的原文，或一句带 code 的话 `{code, params}`
     （打不开、外键失效、检查出错）。两种都能直接作为报错的参数。"""
     try:
-        connection = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+        connection = sqlite3.connect(readonly_uri(db), uri=True)
     except sqlite3.Error as exc:
         return {"code": "labels.ledgerBackups.integrity.openFailed", "params": {"error": str(exc)}}
     try:
@@ -406,7 +407,7 @@ def _record(live: Path, **fields) -> dict:
 
 
 def _page_size(path: Path) -> int:
-    with closing(sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)) as connection:
+    with closing(sqlite3.connect(readonly_uri(path), uri=True)) as connection:
         return int(connection.execute("PRAGMA page_size").fetchone()[0])
 
 
@@ -417,7 +418,7 @@ def _copy_into(source: Path, live: Path) -> None:
     `live` 还是原来的账本，不会只剩半份。这是不直接换文件的原因：Windows 上服务的连接还开着，
     WAL 模式下 `-wal` 里也可能有没合进主文件的已提交内容。
     """
-    src = sqlite3.connect(f"file:{source.as_posix()}?mode=ro", uri=True)
+    src = sqlite3.connect(readonly_uri(source), uri=True)
     dst = sqlite3.connect(live, timeout=30)
     try:
         src.backup(dst)
@@ -443,7 +444,7 @@ def _carry_operational(live: Path, saved: Path) -> None:
     """
     connection = sqlite3.connect(live.resolve().as_uri(), uri=True, timeout=30, isolation_level=None)
     try:
-        connection.execute("ATTACH DATABASE ? AS saved", (saved.resolve().as_uri() + "?mode=ro",))
+        connection.execute("ATTACH DATABASE ? AS saved", (readonly_uri(saved),))
         def columns(schema: str, table: str) -> list[str]:
             return [row[1] for row in connection.execute(f"PRAGMA {schema}.table_info({table})")]
 
@@ -629,6 +630,7 @@ class LedgerBackups:
         self.organize = organize_dir(config.directory("generated"))
         self.migrations_dir = migrations_dir
         self.after_restore = after_restore
+        self.database = runs.database if runs is not None else None
         self.backup_job = BackgroundJob("PeachLedgerBackup", task_key="ledger-backup", runs=runs)
         self.restore_job = BackgroundJob("PeachLedgerRestore", task_key="ledger-restore", runs=runs)
         self.offline_restore = BackgroundJob("PeachLedgerRestore", task_key="ledger-restore")
@@ -676,21 +678,26 @@ class LedgerBackups:
         return self.snapshot()
 
     def start_restore(self, ident: object) -> dict:
+        import socket
         from .health import inspect_database
-        from .runtime_prepare import configured_ledger_writer
+        from .jobs import process_alive
+        from .runtime_prepare import configured_ledger_writer, task_gate
         from . import update_tasks
         writer, reason = configured_ledger_writer(self.config, language=None)
         if not writer:
             raise BackupRejected("errors.ledgerBackups.writerOnly", {"reason": reason})
         backup = resolve(self.live, self.organize, ident)
-        readable = bool(inspect_database(self.live, self.migrations_dir)["readable"])
+        task_rows = bool(inspect_database(self.live, self.migrations_dir)["readable"])
+        if task_rows:
+            task_rows = not task_gate(self.live, host=socket.gethostname(), alive=process_alive).corrupted
+        damaged = self.database is not None and self.database.corrupted
         with self.lock:
             if self._busy():
                 raise BackupRejected("errors.ledgerBackups.busy")
-            busy = update_tasks.running(self.live, task_rows=readable)
+            busy = update_tasks.running(self.live, task_rows=task_rows)
             if busy:
                 raise BackupRejected("errors.ledgerBackups.tasksRunning", {"tasks": list(busy)})
-            job = self.restore_job if readable else self.offline_restore
+            job = self.offline_restore if damaged or not task_rows else self.restore_job
             self._restoring = job
             migrations_dir = self.migrations_dir
 
@@ -700,20 +707,22 @@ class LedgerBackups:
                 try:
                     own_files, own_runs = job.registration(identity)
                     late = update_tasks.running(self.live, own_files=own_files, own_runs=own_runs,
-                                                task_rows=readable)
+                                                task_rows=task_rows)
                     if late:
                         raise BackupRejected("errors.ledgerBackups.tasksRunningNotRestored",
                                              {"tasks": list(late)})
                     outcome = restore(self.live, backup, migrations_dir=migrations_dir or MIGRATIONS_DIR,
                                       progress=lambda **values: job.update(identity, **values),
                                       keep_recent=self.keep_recent())
+                    if self.database is not None:
+                        self.database.record_restored()
+                    if self.after_restore is not None:
+                        try:
+                            self.after_restore()
+                        except Exception:
+                            log.warning("Failed to clear caches after restore", exc_info=True)
                 finally:
                     update_tasks.release(self.live, token)
-                if self.after_restore is not None:
-                    try:
-                        self.after_restore()
-                    except Exception:
-                        log.warning("Failed to clear caches after restore", exc_info=True)
                 job.update(identity, status="complete", **stage_fields('backup.restoreDone'), backup=backup.name,
                            saved=outcome.saved.name if outcome.saved else "",
                            migrated=len(outcome.migrated))
