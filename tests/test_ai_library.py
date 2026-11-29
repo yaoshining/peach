@@ -248,6 +248,41 @@ class AILibraryTests(unittest.TestCase):
             personal_records.delete_asset_rows(conn, [1])
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM asset_content_translation").fetchone()[0], 0)
 
+    def test_approval_requires_a_writable_ledger(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from peach.routes_api import router
+
+        app = FastAPI()
+        app.include_router(router)
+        app.state.settings = SimpleNamespace(token="fixture-token", access_path=None)
+        app.state.web_contract = self.contract
+        result, _ = self.suggest("translate", {"title": "戴眼鏡的人", "summary": "穿藍衣的人正在看書。"})
+        route = "/api/ai-library/assets/1"
+        with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 4321),
+                        headers={"X-Token": "fixture-token"}) as client:
+            for status, phrase in (
+                ("reader", {"code": "labels.sync.readOnlyWriter", "params": {"owner": "writer"}}),
+                ("conflict", {"code": "labels.sync.readOnlyConflict", "params": {"detail": "fixture conflict"}}),
+            ):
+                with self.subTest(status=status):
+                    app.state.sync = SimpleNamespace(status=status, read_only=True, detail=status,
+                                                     read_only_message="账本只读", read_only_phrase=phrase)
+                    response = client.post(f"{route}/approve", json={"token": result["token"]})
+                    self.assertEqual(response.status_code, 409)
+                    self.assertEqual(response.json(), {
+                        "error": "ledger read-only", "detail": status, "message": "账本只读",
+                        "message_code": phrase["code"], "message_params": phrase["params"],
+                    })
+                    self.assertEqual(client.get(route).json()["translations"], [])
+
+            app.state.sync = SimpleNamespace(status="writer", read_only=False)
+            approved = client.post(f"{route}/approve", json={"token": result["token"]})
+            self.assertEqual(approved.status_code, 200)
+            self.assertEqual(approved.json(), {"ok": True})
+            row, = client.get(route).json()["translations"]
+            self.assertEqual(row["title"], result["title"])
+
     def test_english_translation_uses_task_model_and_effort_without_changing_tagging(self):
         web_ai_library.configure(self.state, {"provider": "openai", "model": "gpt-5.4-mini", "api_key": "fixture-key"})
         web_ai_library.configure_task(self.state, {"task": "translate", "provider": "openai", "model": "gpt-6-luna",

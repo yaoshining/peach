@@ -19,6 +19,7 @@ Entries are written for users to scan: one sentence each, saying where something
 ### Fixed / 修复
 
 - **Library**: Keep registered subtitles playable when renaming, moving, or restoring a folder (#5). / **馆藏**：重命名、移动或还原目录后，已登记的外挂字幕仍能播放（#5）。
+- **Library**: Show the ledger's read-only message when approving AI suggestions on a read-only instance (#5). / **馆藏**：在只读实例上确认 AI 建议时，显示账本只读原因（#5）。
 
 ## [0.63.0] - 2026-11-27
 

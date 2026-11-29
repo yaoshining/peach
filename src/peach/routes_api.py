@@ -50,6 +50,23 @@ router = APIRouter()
 LOGGER = logging.getLogger(__name__)
 
 
+def _ledger_write_conflict(request: Request) -> JSONResponse | None:
+    sync = request.app.state.sync
+    if sync is None or not sync.read_only:
+        return None
+    phrase = sync.read_only_phrase
+    return JSONResponse(
+        {
+            "error": "ledger read-only",
+            "detail": sync.detail,
+            "message": sync.read_only_message,
+            "message_code": phrase["code"],
+            "message_params": phrase.get("params", {}),
+        },
+        status_code=409,
+    )
+
+
 @router.get("/api/providers")
 def provider_health(request: Request, args: dict[str, str] = Depends(require_auth)):
     return request.app.state.providers.health()
@@ -300,6 +317,9 @@ def ai_asset_suggest(request: Request, asset_id: int, body: dict = Body(...), _a
 @router.post("/api/ai-library/assets/{asset_id}/approve")
 def ai_asset_approve(request: Request, asset_id: int, body: dict = Body(...), _args=Depends(require_auth)):
     _ai_access(request)
+    conflict = _ledger_write_conflict(request)
+    if conflict is not None:
+        return conflict
     return web_ai_library.approve(request.app.state.web_contract, asset_id, body)
 
 
@@ -732,25 +752,14 @@ def api_post(
     body: dict[str, Any] = Body(default_factory=dict),
     _args: dict[str, str] = Depends(require_auth),
 ):
-    sync = request.app.state.sync
     route_path = f"/api/{route}"
     if route_path in LOCAL_ONLY_ROUTES:
         request.app.state.local_only(request)
-    if (sync is not None and sync.read_only
-            and route_path not in web_contract.READ_ONLY_POST_ROUTES):
-        # 非写入端或冲突状态都只读；继续写只会产生无法自动合并的分叉。
-        # 但只读的 POST 要放行：它们用 POST 只是因为要带请求体，并不碰账本。
-        # `detail` 是诊断信息，`message` 是给用户的可读解释与恢复方式。
-        return JSONResponse(
-            {
-                "error": "ledger read-only",
-                "detail": sync.detail,
-                "message": sync.read_only_message,
-                "message_code": sync.read_only_phrase["code"],
-                "message_params": sync.read_only_phrase.get("params", {}),
-            },
-            status_code=409,
-        )
+    # 只读的 POST 用请求体传参，可以在账本只读时执行。
+    if route_path not in web_contract.READ_ONLY_POST_ROUTES:
+        conflict = _ledger_write_conflict(request)
+        if conflict is not None:
+            return conflict
     try:
         return web_contract.dispatch_api_post(
             request.app.state.web_contract, route_path, body)
