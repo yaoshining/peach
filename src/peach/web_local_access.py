@@ -80,6 +80,18 @@ def private_ai_client(request: Request, *, allow_lan_host: bool = True) -> bool:
     return True
 
 
+def host_ai_client(request: Request) -> bool:
+    """Recognize the host's own browser on either loopback or its bound LAN address."""
+    if loopback_client(request):
+        return True
+    server = request.scope.get("server")
+    if not request.client or not server or request.client.host != server[0]:
+        return False
+    host = (request.url.hostname or "").lower().rstrip(".")
+    mdns = (getattr(request.app.state.settings, "mdns_name", "") or "").lower().rstrip(".").removesuffix(".local")
+    return (host == server[0] or bool(mdns and host == f"{mdns}.local")) and local_client(request)
+
+
 def local_client(request: Request) -> bool:
     """桌面限本机，Docker 允许本机与私有网络，拒绝代理转发。"""
     if not request.client or tunnel_forwarded(request):

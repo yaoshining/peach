@@ -246,15 +246,17 @@ class StrmPlaybackTests(unittest.TestCase):
         service = self.app.state.transcode_service
         with patch.dict(os.environ, {direct_playback.AUTO_TOKEN_ENV: 'y' * 32}), \
                 patch('peach.direct_playback.automatic_url', return_value=None), \
-                patch.object(filesystem, 'file_for', return_value=video), \
+                patch.object(filesystem, 'located', return_value=(video, video.stat())), \
                 patch('peach.routes_media._needs_conversion', return_value=True), \
                 patch.object(service, 'remuxes', return_value=False), \
                 patch('peach.routes_media._hls_plan', return_value=(None, None, [(0, 6)], 'transcode')), \
                 route_client(self.app) as client:
             plan = client.get('/api/stream-plan?id=1&session=one').json()
             failed = client.get(plan['src'])
-            fallback = client.get('/api/stream-plan?id=1&session=one&direct=0').json()
+            retried = client.get('/api/stream-plan?id=1&session=one&direct=0')
         self.assertEqual(failed.status_code, 503)
+        self.assertEqual(retried.status_code, 200, retried.text)
+        fallback = retried.json()
         self.assertEqual((fallback['protocol'], fallback['mime_type']), ('hls', 'application/vnd.apple.mpegurl'))
 
     def test_malformed_direct_response_returns_to_mount_without_session(self):
