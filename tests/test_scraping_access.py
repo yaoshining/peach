@@ -183,7 +183,13 @@ class ScrapingAccessTests(unittest.TestCase):
         with patch("peach.browser_transport.shared") as shared:
             transport._browser_for("javten")
         headless = shared.call_args.kwargs["headless"]
+        session = patch("peach.browser_transport.window_session", return_value=True)
+        self.addCleanup(session.stop)
+        display = session.start()
         self.assertFalse(headless())
+        display.return_value = False
+        self.assertTrue(headless())
+        display.return_value = True
         self.assertEqual(save_browser_mode(self.root, "headless"), "headless")
         self.assertTrue(headless())
         with self.assertRaises(ValueError):
@@ -191,8 +197,14 @@ class ScrapingAccessTests(unittest.TestCase):
         self.assertEqual(browser_mode(self.root), "headless")
         from peach.web_scraping import w_scraping_settings
         contract = SimpleNamespace(follow_secrets_root=self.root)
-        self.assertEqual(w_scraping_settings(contract, {"browser_mode": "window"}),
-                         {"ok": True, "browser_mode": "window"})
+        with patch("peach.browser_transport.find_browser", return_value=None):
+            self.assertFalse(q_scraping(contract, {})["browser_available"])
+            with self.assertRaises(ValueError):
+                w_scraping_settings(contract, {"browser_mode": "window"})
+            self.assertEqual(browser_mode(self.root), "headless")
+        with patch("peach.browser_transport.find_browser", return_value="chromium"):
+            self.assertEqual(w_scraping_settings(contract, {"browser_mode": "window"}),
+                             {"ok": True, "browser_mode": "window"})
         self.assertEqual(q_scraping(contract, {})["browser_mode"], "window")
         (self.root / "scraping-browser.json").write_text("{broken", encoding="utf-8")
         self.assertEqual(browser_mode(self.root), "window", "存坏了按默认")
@@ -361,7 +373,7 @@ class ScrapingAccessTests(unittest.TestCase):
 
         登录墙不一定回 403。跟完重定向落在登录页的那次响应是 200，只看状态码的判据
         会把一次「其实什么都没取到」报成可连接。反过来，只剩状态码可看的 403 也不许
-        报成登录墙：`docs/SOURCING.md` 记着那些 403 多半是出口 IP 被封，去官网登录
+        报成登录墙：那些 403 多半是出口 IP 被封（`docs/zh-CN/dev/SCRAPING_INTERNALS.md`「撞上 403 或验证页之后」），去官网登录
         白做一场，正确动作是等或换出口。措辞与元数据来源同源，页面不另写一份。
         """
         contract = SimpleNamespace(follow_secrets_root=self.root)
@@ -841,10 +853,9 @@ class ScrapingAccessTests(unittest.TestCase):
         contract = SimpleNamespace(cover_root=self.root / "covers", candidate_root=self.root,
                                    follow_secrets_root=self.root / "secrets", follow_sources_root=self.root)
         candidate = Candidate("javdb", "https://javdb.com/fixture.jpg")
-        with patch("peach.jav_cover_fetch.best_cover", side_effect=NotFound("errors.javCoverFetch.noCandidates")), \
+        with patch("peach.cover_source_sweep.review_file", side_effect=NotFound("errors.javCoverFetch.noCandidates")), \
                 patch("peach.web_scraping._community_cover", return_value=(candidate, (1600, 1000), b"image", ())), \
-                patch("peach.cover_artwork.install_cover") as install, \
-                patch("peach.jav_cover_fetch.dmm_portrait", return_value=None):
+                patch("peach.cover_artwork.install_cover") as install:
             result = _fetch_cover(contract, "ABW-232")
         self.assertTrue(result["ok"])
         self.assertIn("javdb", result["result"].lower())
@@ -865,15 +876,15 @@ class ScrapingAccessTests(unittest.TestCase):
             provider.close.assert_called_once()
 
     def test_manual_community_timeout_preserves_official_connection_error(self):
-        from peach.web_scraping import _manual_cover_candidate
-        from peach.jav_cover_fetch import CoverConnectError, DeadlineExceeded
-        contract = SimpleNamespace(follow_sources_root=self.root)
-        official = CoverConnectError('errors.javCoverFetch.hostsUnreachable')
-        with patch('peach.jav_cover_fetch.best_cover', side_effect=official), \
-                patch('peach.web_scraping._community_cover', side_effect=DeadlineExceeded('errors.libraryProcessing.deadlineRetryLater')):
-            with self.assertRaises(CoverConnectError) as caught:
-                _manual_cover_candidate(contract, 'ABW-232', None, (), {})
-        self.assertIs(caught.exception, official)
+        from peach.web_scraping import _fetch_cover
+        from peach.jav_cover_fetch import CoverConnectError, DeadlineExceeded, HOSTS_UNREACHABLE_CODE
+        contract = SimpleNamespace(cover_root=self.root, candidate_root=self.root,
+                                   follow_secrets_root=self.root / "secrets", follow_sources_root=self.root)
+        with patch("peach.cover_source_sweep.review_file", side_effect=CoverConnectError(HOSTS_UNREACHABLE_CODE)), \
+                patch("peach.web_scraping._community_cover", side_effect=DeadlineExceeded('errors.libraryProcessing.deadlineRetryLater')):
+            result = _fetch_cover(contract, "ABW-232")
+        self.assertEqual(result["reason"], "network")
+        self.assertEqual(result["error_parts"][0]["code"], HOSTS_UNREACHABLE_CODE)
 
     def test_cached_manual_community_cover_still_shows_source(self):
         from peach.web_scraping import _fetch_cover
@@ -889,6 +900,18 @@ class ScrapingAccessTests(unittest.TestCase):
         self.assertTrue(result['ok'])
         self.assertIn('javdb', result['result'].lower())
 
+
+    def _cover_comparison(self, candidate, data):
+        from contextlib import ExitStack
+        from peach.cover_source_sweep import SweepResult
+        image = Image.open(io.BytesIO(data))
+        image.load()
+        stack = ExitStack()
+        stack.enter_context(patch('peach.cover_source_sweep.collect_sources',
+                                  return_value=SweepResult((candidate,), {}, True)))
+        download = stack.enter_context(patch('peach.cover_review.download', return_value=(data, image)))
+        return stack, download
+
     def test_full_quality_bytes_are_installed_and_cache_avoids_download(self):
         from peach.web_scraping import _fetch_cover
         from peach.jav_cover_fetch import Candidate
@@ -897,15 +920,27 @@ class ScrapingAccessTests(unittest.TestCase):
         original = output.getvalue()
         contract = SimpleNamespace(cover_root=self.root / "covers", candidate_root=self.root,
                                    follow_secrets_root=self.root / "secrets", follow_sources_root=self.root)
-        with patch("peach.jav_cover_fetch.best_cover", return_value=(
-            Candidate("dmm", "https://pics.dmm.co.jp/fixture.jpg"), (1600, 1000), original,
-        )) as fetch:
+        stack, fetch = self._cover_comparison(Candidate("dmm", "https://pics.dmm.co.jp/fixture.jpg"), original)
+        with stack:
             result = _fetch_cover(contract, "ABW-232")
             cached = _fetch_cover(contract, "ABW-232")
         self.assertTrue(result["ok"])
         self.assertTrue(cached["ok"])
         self.assertEqual(fetch.call_count, 1)
         self.assertEqual((contract.cover_root / "ABW-232.jpg").read_bytes(), original)
+
+    def test_manual_cover_refreshes_a_completed_day_old_review(self):
+        from peach.web_scraping import _fetch_cover
+        target = self.root / 'ABC-123.jpg'
+        Image.new('RGB', (800, 540)).save(target)
+        contract = SimpleNamespace(cover_root=self.root, candidate_root=self.root,
+                                   follow_secrets_root=self.root / 'secrets', follow_sources_root=self.root)
+        for done, age, refresh in [(True, 86500, True), (True, 60, False), (False, 86500, False)]:
+            receipt = {'complete': done, 'sources': {'avbase': {'checked_at': time.time() - age}}}
+            with self.subTest(done=done, age=age), patch('peach.cover_review.review_status', return_value=receipt), \
+                    patch('peach.cover_source_sweep.review_file', return_value=(False, receipt)) as compare:
+                self.assertTrue(_fetch_cover(contract, target.stem)['ok'])
+                self.assertEqual(compare.call_args.kwargs['refresh'], refresh)
 
     def test_smaller_candidate_cannot_overwrite_a_full_quality_cover(self):
         from peach.web_scraping import _fetch_cover
@@ -915,9 +950,10 @@ class ScrapingAccessTests(unittest.TestCase):
         original = target.read_bytes()
         contract = SimpleNamespace(cover_root=self.root, candidate_root=self.root,
                                    follow_secrets_root=self.root / "secrets", follow_sources_root=self.root)
-        with patch("peach.jav_cover_fetch.best_cover", return_value=(
-            Candidate("dmm", "https://pics.dmm.co.jp/fixture.jpg"), (800, 600), b"small",
-        )):
+        small = io.BytesIO()
+        Image.new("RGB", (800, 600)).save(small, "JPEG")
+        stack, _ = self._cover_comparison(Candidate("dmm", "https://pics.dmm.co.jp/fixture.jpg"), small.getvalue())
+        with stack:
             result = _fetch_cover(contract, "ABW-232")
         self.assertTrue(result["ok"])
         self.assertEqual(result["reason"], "kept_existing")
@@ -945,9 +981,8 @@ class ScrapingAccessTests(unittest.TestCase):
         contract = SimpleNamespace(cover_root=self.root, candidate_root=self.root,
                                    follow_secrets_root=self.root / "secrets",
                                    follow_sources_root=self.root)
-        with patch("peach.jav_cover_fetch.best_cover", return_value=(
-            candidate_for(product), (840, 472), new.getvalue(),
-        )), patch("peach.cover_artwork._sidecars", return_value={}):
+        stack, _ = self._cover_comparison(candidate_for(product), new.getvalue())
+        with stack, patch("peach.cover_artwork._sidecars"):
             result = _fetch_cover(contract, "259LUXU-1509")
         self.assertTrue(result["ok"])
         self.assertNotEqual(result.get("reason"), "kept_existing")
@@ -960,19 +995,11 @@ class ScrapingAccessTests(unittest.TestCase):
                                    follow_secrets_root=self.root / "secrets", follow_sources_root=self.root)
         cases = [(403, "access_denied"), (503, "source_error"), (404, "no_candidate"), (None, "network")]
         for status, reason in cases:
-            def fetch(transport, *args, **kwargs):
-                try:
-                    transport(HttpRequest("GET", "https://example.test/private?token=secret", {}), 1, 100)
-                except httpx.TransportError:
-                    pass
-                raise NotFound("errors.javCoverFetch.noCandidates")
-            with self.subTest(reason=reason), patch("peach.jav_cover_fetch.best_cover", side_effect=fetch), \
-                    patch("peach.web_scraping._community_cover", side_effect=NotFound("errors.communityCatalog.noCovers")), \
-                    patch("peach.web_scraping.SourceTransport") as factory:
-                if status is None:
-                    factory.return_value.side_effect = httpx.ConnectError("private?token=secret")
-                else:
-                    factory.return_value.return_value = HttpResponse(status, {}, b"")
+            receipt = {'sources': {'dmm': {'http_status': status, 'kind': 'network' if status is None else ''}}}
+            with self.subTest(reason=reason), patch("peach.cover_source_sweep.review_file",
+                    side_effect=NotFound("errors.javCoverFetch.noCandidates")), patch(
+                        "peach.cover_review.review_status", return_value=receipt), patch(
+                        "peach.web_scraping._community_cover", side_effect=NotFound("errors.communityCatalog.noCovers")):
                 result = _fetch_cover(contract, "ABW-232")
             self.assertFalse(result["ok"])
             self.assertEqual(result["reason"], reason)
@@ -987,9 +1014,8 @@ class ScrapingAccessTests(unittest.TestCase):
         from peach.jav_cover_fetch import HOSTS_UNREACHABLE, HOSTS_UNREACHABLE_CODE, CoverConnectError
         contract = SimpleNamespace(cover_root=self.root, candidate_root=self.root,
                                    follow_secrets_root=self.root / "secrets", follow_sources_root=self.root)
-        with patch("peach.jav_cover_fetch.best_cover", side_effect=CoverConnectError(HOSTS_UNREACHABLE_CODE)), \
-                patch("peach.web_scraping._community_cover", side_effect=CoverConnectError(HOSTS_UNREACHABLE_CODE)), \
-                patch("peach.web_scraping.SourceTransport"):
+        with patch("peach.cover_source_sweep.review_file", side_effect=CoverConnectError(HOSTS_UNREACHABLE_CODE)), \
+                patch("peach.web_scraping._community_cover", side_effect=CoverConnectError(HOSTS_UNREACHABLE_CODE)):
             result = _fetch_cover(contract, "ABW-232")
         self.assertEqual(result["reason"], "network")
         self.assertEqual(result["error"], f"{HOSTS_UNREACHABLE}，未能完成封面比较；{MOBILE_BROADBAND_HINT}已有图片保留。")
